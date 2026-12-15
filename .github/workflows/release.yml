@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Versión del release (ej. v1.0.0)"
+        description: "Versión del release (ej. v1.1.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.1.0"
 
 permissions:
   contents: write
@@ -31,7 +31,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: Compilar aplicación Windows (--onedir)
+      - name: Compilar aplicación Windows y servidor MCP (--onedir)
         run: |
           pyinstaller --clean --noconfirm build.spec
 
@@ -39,8 +39,8 @@ jobs:
         shell: pwsh
         run: |
           $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ inputs.version }}" }
-          $zipName = "ControlDePantalla-$tag-win64.zip"
-          Compress-Archive -Path "dist\ControlDePantalla\*" -DestinationPath $zipName -Force
+          $zipName = "ControlBrilloDePantalla-$tag-win64.zip"
+          Compress-Archive -Path "dist\ControlBrilloDePantalla\*" -DestinationPath $zipName -Force
           $hash = (Get-FileHash -Path $zipName -Algorithm SHA256).Hash.ToLower()
           "$hash  $zipName" | Out-File -FilePath "SHA256SUMS.txt" -Encoding ascii
           echo "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
@@ -50,7 +50,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_TAG }}
-          name: "Control de Pantalla ${{ env.RELEASE_TAG }}"
+          name: "Control Brillo de Pantalla ${{ env.RELEASE_TAG }}"
           generate_release_notes: true
           files: |
             ${{ env.ZIP_NAME }}
