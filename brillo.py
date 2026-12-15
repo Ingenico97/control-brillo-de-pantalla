@@ -5,10 +5,13 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import time
 import tkinter as tk
 from tkinter import colorchooser
 import traceback
+from PIL import Image, ImageTk
 import ttkbootstrap as ttk
 
 # Instancias dedicadas de DLLs de Windows (evita mutar la caché global de ctypes.windll)
@@ -16,6 +19,7 @@ usuario32 = ctypes.WinDLL("user32", use_last_error=True)
 graficos32 = ctypes.WinDLL("gdi32", use_last_error=True)
 administrador_ventanas = ctypes.WinDLL("dwmapi")
 nucleo32 = ctypes.WinDLL("kernel32", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 # Tipos de retorno y argumentos explícitos para Windows de 64 bits
 usuario32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
@@ -49,6 +53,14 @@ usuario32.SetForegroundWindow.argtypes = [wintypes.HWND]
 usuario32.SetForegroundWindow.restype = wintypes.BOOL
 usuario32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
 usuario32.MessageBoxW.restype = ctypes.c_int
+usuario32.LoadImageW.argtypes = [
+    wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int, wintypes.UINT,
+]
+usuario32.LoadImageW.restype = wintypes.HANDLE
+usuario32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+usuario32.SendMessageW.restype = ctypes.c_ssize_t
+usuario32.DestroyIcon.argtypes = [wintypes.HICON]
+usuario32.DestroyIcon.restype = wintypes.BOOL
 
 if hasattr(usuario32, "SetProcessDpiAwarenessContext"):
     usuario32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
@@ -56,6 +68,10 @@ if hasattr(usuario32, "SetProcessDpiAwarenessContext"):
 if hasattr(usuario32, "SetProcessDPIAware"):
     usuario32.SetProcessDPIAware.argtypes = []
     usuario32.SetProcessDPIAware.restype = wintypes.BOOL
+
+if hasattr(shell32, "SetCurrentProcessExplicitAppUserModelID"):
+    shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wintypes.LPCWSTR]
+    shell32.SetCurrentProcessExplicitAppUserModelID.restype = ctypes.c_long
 
 graficos32.CreateCompatibleDC.argtypes = [wintypes.HDC]
 graficos32.CreateCompatibleDC.restype = wintypes.HDC
@@ -77,13 +93,18 @@ administrador_ventanas.DwmSetWindowAttribute.restype = ctypes.c_long
 
 nucleo32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
 nucleo32.CreateMutexW.restype = wintypes.HANDLE
+nucleo32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+nucleo32.OpenMutexW.restype = wintypes.HANDLE
 nucleo32.CloseHandle.argtypes = [wintypes.HANDLE]
 nucleo32.CloseHandle.restype = wintypes.BOOL
 
 # Constantes de la API de Windows para modificar el estilo y comportamiento de la ventana
-TITULO_VENTANA = "Control de Pantalla"
+VERSION_APP = "1.1.0"
+TITULO_VENTANA = "Control Brillo de Pantalla"
+APP_USER_MODEL_ID = "Ingenico97.ControlBrilloDePantalla"
 NOMBRE_MUTEX = "Local\\BrilloControlPantallaMutex"
 ERROR_YA_EXISTE = 183                      # ERROR_ALREADY_EXISTS
+SYNCHRONIZE = 0x00100000
 ANCESTRO_RAIZ = 2                          # GA_ROOT: ventana real de nivel superior sin subir a GW_OWNER
 INDICE_ESTILO_EXTENDIDO = -20              # GWL_EXSTYLE
 BANDERA_TRANSPARENTE_A_CLICS = 0x00000020  # WS_EX_TRANSPARENT: los clics atraviesan la ventana
@@ -96,6 +117,11 @@ EXCLUIR_DE_CAPTURA = 0x00000011            # WDA_EXCLUDEFROMCAPTURE: invisible e
 RESTAURAR_VENTANA = 9                      # SW_RESTORE
 ICONO_ERROR = 0x10                         # MB_ICONERROR
 POSICION_SIN_CAMBIOS = 0x0001 | 0x0002 | 0x0010  # SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+WM_SETICON = 0x0080
+ICON_SMALL = 0
+ICON_BIG = 1
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x00000010
 
 # Constantes de GetSystemMetrics para medir la pantalla virtual (todos los monitores juntos)
 METRICA_ORIGEN_HORIZONTAL_VIRTUAL = 76  # SM_XVIRTUALSCREEN
@@ -123,6 +149,7 @@ COLOR_AMBAR_RGB = (255, 140, 0)  # #FF8C00
 CALIDEZ_INICIAL = 0.0            # 0.0 = Negro puro, 1.0 = Ámbar puro
 CALIDEZ_NOCHE_CALIDA = 0.45      # Punto dulce entre negro y ámbar (#4D2A00): cálido sin lavar los negros
 INTERVALO_VERIFICAR_PANTALLA_MS = 2000
+INTERVALO_VERIFICAR_COMANDOS_MS = 150
 LIMITE_LOG_BYTES = 256 * 1024
 PATRON_COLOR_HEX = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
@@ -132,6 +159,8 @@ ARCHIVO_ICONO = BASE_RECURSOS / "brillo.ico"
 
 CARPETA_DATOS = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Brillo"
 ARCHIVO_CONFIG = CARPETA_DATOS / "config.json"
+ARCHIVO_ESTADO = CARPETA_DATOS / "estado.json"
+ARCHIVO_COMANDO = CARPETA_DATOS / "comando.json"
 ARCHIVO_LOG = CARPETA_DATOS / "error.log"
 
 
@@ -173,6 +202,14 @@ def color_desde_calidez(calidez):
     return f"#{rojo:02X}{verde:02X}{azul:02X}"
 
 
+def escribir_json_atomico(ruta, datos):
+    """Escribe un archivo JSON de forma atómica para evitar lecturas parciales entre procesos."""
+    CARPETA_DATOS.mkdir(parents=True, exist_ok=True)
+    temporal = ruta.with_suffix(".tmp")
+    temporal.write_text(json.dumps(datos, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temporal, ruta)
+
+
 def registrar_mensaje_log(texto):
     """Guarda un mensaje técnico con marca de tiempo en %LOCALAPPDATA%\\Brillo\\error.log (con rotación)."""
     try:
@@ -211,10 +248,28 @@ def activar_dpi_awareness():
         pass
 
 
+def registrar_identidad_barra_tareas():
+    """Asigna un AppUserModelID propio para que la barra de tareas muestre nuestro ícono y no el de Python."""
+    try:
+        if hasattr(shell32, "SetCurrentProcessExplicitAppUserModelID"):
+            shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+    except OSError:
+        pass
+
+
 def obtener_ventana_raiz(id_widget):
     """Obtiene el HWND de nivel superior propio de un widget Tk sin subir al propietario."""
     hwnd = usuario32.GetAncestor(id_widget, ANCESTRO_RAIZ)
     return hwnd or id_widget
+
+
+def instancia_gui_activa():
+    """Comprueba de forma autoritativa con el kernel de Windows si la GUI ya está en ejecución."""
+    manejador = nucleo32.OpenMutexW(SYNCHRONIZE, False, NOMBRE_MUTEX)
+    if manejador:
+        nucleo32.CloseHandle(manejador)
+        return True
+    return False
 
 
 def adquirir_instancia_unica():
@@ -275,14 +330,31 @@ def cargar_configuracion():
 def guardar_configuracion(opacidad, color, direccion, calidez):
     """Persiste el perfil actual de forma silenciosa en %LOCALAPPDATA%\\Brillo\\config.json."""
     try:
-        CARPETA_DATOS.mkdir(parents=True, exist_ok=True)
         contenido = {
             "opacidad": round(max(0.0, min(OPACIDAD_MAXIMA, float(opacidad))), 4),
             "color": color,
             "direccion": direccion,
             "calidez": round(max(0.0, min(1.0, float(calidez))), 4),
         }
-        ARCHIVO_CONFIG.write_text(json.dumps(contenido, ensure_ascii=False, indent=2), encoding="utf-8")
+        escribir_json_atomico(ARCHIVO_CONFIG, contenido)
+    except OSError:
+        pass
+
+
+def guardar_estado_vivo(activo, opacidad, color, direccion, calidez, pausada):
+    """Publica el estado en vivo en %LOCALAPPDATA%\\Brillo\\estado.json para integraciones locales (MCP)."""
+    try:
+        contenido = {
+            "activo": bool(activo),
+            "pid": os.getpid() if activo else None,
+            "opacidad_porcentaje": round(max(0.0, min(OPACIDAD_MAXIMA, float(opacidad))) * 100),
+            "calidez_porcentaje": round(max(0.0, min(1.0, float(calidez))) * 100),
+            "color": color,
+            "direccion": direccion,
+            "pausado": bool(pausada),
+            "actualizado": datetime.now().isoformat(timespec="seconds"),
+        }
+        escribir_json_atomico(ARCHIVO_ESTADO, contenido)
     except OSError:
         pass
 
@@ -392,7 +464,7 @@ class CapaOscurecimiento(tk.Toplevel):
 
     def cambiar_opacidad(self, opacidad):
         """Actualiza la intensidad usando alfa_constante sin regenerar píxeles."""
-        self.opacidad_actual = opacidad
+        self.opacidad_actual = max(0.0, min(OPACIDAD_MAXIMA, float(opacidad)))
         self._actualizar_alfa_rapido()
 
     def cambiar_color(self, color_hexadecimal):
@@ -635,15 +707,13 @@ class PanelDeControl(ttk.Window):
 
         self._id_guardado_config = None
         self._id_aplicar_calidez = None
-        self._actualizando_calidez_ui = False
+        self._id_sondeo_comandos = None
+        self._actualizando_ui = False
+        self._icono_tk = None
+        self._hicon_pequeno = None
+        self._hicon_grande = None
         self._config_inicial = cargar_configuracion()
         self.calidez_actual = self._config_inicial["calidez"]
-
-        if ARCHIVO_ICONO.exists():
-            try:
-                self.iconbitmap(default=str(ARCHIVO_ICONO))
-            except tk.TclError:
-                pass
 
         # Crear la capa vinculada a esta ventana como propietaria
         self.capa = CapaOscurecimiento(
@@ -656,6 +726,7 @@ class PanelDeControl(ttk.Window):
         self._construir_interfaz()
         self._centrar_en_pantalla()
         self._oscurecer_barra_de_titulo()
+        self._aplicar_icono_ventana()
 
         # Mantener siempre el panel por encima de la capa de oscurecimiento
         self.bind("<FocusIn>", lambda _e: self._mantener_capa_debajo())
@@ -664,11 +735,56 @@ class PanelDeControl(ttk.Window):
         self.protocol("WM_DELETE_WINDOW", self._cerrar_aplicacion)
 
         self.deiconify()
+        self._aplicar_icono_win32()
         self._mantener_capa_debajo()
+        self._publicar_estado_vivo(activo=True)
+        self._programar_sondeo_comandos()
 
     def report_callback_exception(self, exc, val, tb):
         """Captura errores dentro de eventos de Tkinter y los guarda en error.log."""
         registrar_excepcion("callback de interfaz", exc, val, tb, mostrar_alerta=False)
+
+    def _aplicar_icono_ventana(self):
+        """Reemplaza el ícono por defecto de ttkbootstrap en barra de título, Alt+Tab y barra de tareas."""
+        if not ARCHIVO_ICONO.exists():
+            return
+        try:
+            with Image.open(ARCHIVO_ICONO) as img:
+                imagen_rgba = img.convert("RGBA").resize((64, 64), Image.Resampling.LANCZOS)
+            self._icono_tk = ImageTk.PhotoImage(imagen_rgba)
+            self.iconphoto(True, self._icono_tk)
+        except Exception as exc:
+            registrar_mensaje_log(f"No se pudo aplicar iconphoto: {exc}")
+        try:
+            self.iconbitmap(str(ARCHIVO_ICONO))
+        except tk.TclError:
+            pass
+        self._aplicar_icono_win32()
+
+    def _aplicar_icono_win32(self):
+        """Envía WM_SETICON (pequeño y grande) directamente al HWND raíz de Windows."""
+        if not ARCHIVO_ICONO.exists():
+            return
+        self.update_idletasks()
+        hwnd = obtener_ventana_raiz(self.winfo_id())
+        if not hwnd:
+            return
+        ruta_str = str(ARCHIVO_ICONO)
+        if not self._hicon_pequeno:
+            self._hicon_pequeno = usuario32.LoadImageW(None, ruta_str, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+        if not self._hicon_grande:
+            self._hicon_grande = usuario32.LoadImageW(None, ruta_str, IMAGE_ICON, 48, 48, LR_LOADFROMFILE)
+        if self._hicon_pequeno:
+            usuario32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, self._hicon_pequeno)
+        if self._hicon_grande:
+            usuario32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, self._hicon_grande)
+
+    def _liberar_iconos_win32(self):
+        for attr in ("_hicon_pequeno", "_hicon_grande"):
+            hicon = getattr(self, attr, None)
+            if hicon:
+                usuario32.DestroyIcon(hicon)
+                setattr(self, attr, None)
 
     def _oscurecer_barra_de_titulo(self):
         """Pide a Windows que dibuje la barra de título en modo oscuro (con respaldo para Win10 < 20H1)."""
@@ -722,7 +838,7 @@ class PanelDeControl(ttk.Window):
         )
         self.etiqueta_porcentaje.pack(side='right')
 
-        ttk.Scale(
+        self.deslizador_opacidad = ttk.Scale(
             contenedor,
             from_=0,
             to=OPACIDAD_MAXIMA * 100,
@@ -731,7 +847,8 @@ class PanelDeControl(ttk.Window):
             length=310,
             command=self._al_mover_deslizador,
             bootstyle="info",
-        ).pack(fill='x', pady=(4, 14))
+        )
+        self.deslizador_opacidad.pack(fill='x', pady=(4, 14))
 
         # --- Sección 2: Mezcla Negro ↔ Ámbar (Calidez) ---
         cabecera_calidez = ttk.Frame(contenedor)
@@ -767,7 +884,7 @@ class PanelDeControl(ttk.Window):
             contenedor,
             text="Elegir Otro Color Personalizado",
             command=self._elegir_color,
-            bootstyle="secondary-outline",
+            bootstyle="light-outline",
         ).pack(fill='x')
 
         # Rectángulo visual con borde sutil para distinguir incluso el negro puro sobre tema oscuro
@@ -792,7 +909,7 @@ class PanelDeControl(ttk.Window):
             contenedor_preajustes,
             text="Noche",
             command=lambda: self._aplicar_calidez_directa(0.0),
-            bootstyle="dark-outline",
+            bootstyle="light-outline",
         ).grid(row=0, column=0, sticky='ew', padx=(0, 4))
 
         ttk.Button(
@@ -830,6 +947,16 @@ class PanelDeControl(ttk.Window):
             bootstyle="danger",
         ).grid(row=0, column=1, sticky='ew')
 
+    def _publicar_estado_vivo(self, activo=True):
+        guardar_estado_vivo(
+            activo=activo,
+            opacidad=self.capa.opacidad_actual,
+            color=self.capa.color_actual,
+            direccion=self.capa.direccion_actual,
+            calidez=self.calidez_actual,
+            pausada=self.capa.pausada,
+        )
+
     def _programar_guardado_config(self):
         """Guarda la configuración tras una breve pausa para evitar escrituras excesivas al arrastrar."""
         if self._id_guardado_config is not None:
@@ -837,7 +964,7 @@ class PanelDeControl(ttk.Window):
                 self.after_cancel(self._id_guardado_config)
             except tk.TclError:
                 pass
-        self._id_guardado_config = self.after(400, self._ejecutar_guardado_config)
+        self._id_guardado_config = self.after(300, self._ejecutar_guardado_config)
 
     def _ejecutar_guardado_config(self):
         self._id_guardado_config = None
@@ -847,9 +974,12 @@ class PanelDeControl(ttk.Window):
             self.capa.direccion_actual,
             self.calidez_actual,
         )
+        self._publicar_estado_vivo(activo=True)
 
     def _al_mover_deslizador(self, valor_como_texto):
         """Convierte el valor del deslizador (0–90) a opacidad (0.0–0.9) y actualiza sin lag."""
+        if self._actualizando_ui:
+            return
         porcentaje = float(valor_como_texto)
         self.etiqueta_porcentaje.configure(text=f"{round(porcentaje)}%")
         self.capa.cambiar_opacidad(porcentaje / 100.0)
@@ -857,7 +987,7 @@ class PanelDeControl(ttk.Window):
 
     def _al_mover_calidez(self, valor_como_texto):
         """Mezcla suavemente entre Negro (#000000) y Ámbar (#FF8C00) con coalescencia ligera."""
-        if self._actualizando_calidez_ui:
+        if self._actualizando_ui:
             return
         calidez = float(valor_como_texto) / 100.0
         self.calidez_actual = calidez
@@ -890,13 +1020,25 @@ class PanelDeControl(ttk.Window):
 
         self.calidez_actual = max(0.0, min(1.0, float(calidez)))
         color = color_desde_calidez(self.calidez_actual)
-        self._actualizando_calidez_ui = True
+        self._actualizando_ui = True
         try:
             self.deslizador_calidez.set(round(self.calidez_actual * 100))
         finally:
-            self._actualizando_calidez_ui = False
+            self._actualizando_ui = False
         self.etiqueta_calidez.configure(text=f"{round(self.calidez_actual * 100)}%")
         self._aplicar_color(color)
+
+    def _aplicar_opacidad_directa(self, opacidad):
+        """Actualiza tanto el deslizador de opacidad como la capa desde comandos externos (MCP)."""
+        opacidad_clamped = max(0.0, min(OPACIDAD_MAXIMA, float(opacidad)))
+        porcentaje = round(opacidad_clamped * 100)
+        self._actualizando_ui = True
+        try:
+            self.deslizador_opacidad.set(porcentaje)
+        finally:
+            self._actualizando_ui = False
+        self.etiqueta_porcentaje.configure(text=f"{porcentaje}%")
+        self.capa.cambiar_opacidad(opacidad_clamped)
 
     def _al_cambiar_direccion(self, _evento):
         """Aplica la dirección elegida y guarda la preferencia."""
@@ -904,15 +1046,18 @@ class PanelDeControl(ttk.Window):
         self._mantener_capa_debajo()
         self._ejecutar_guardado_config()
 
-    def _alternar_pausa(self):
-        """Pausa o reanuda el oscurecimiento conservando la configuración."""
-        nueva_pausa = not self.capa.pausada
-        self.capa.establecer_pausa(nueva_pausa)
-        if nueva_pausa:
+    def _establecer_pausa_ui(self, pausada):
+        self.capa.establecer_pausa(pausada)
+        if self.capa.pausada:
             self.boton_pausa.configure(text="Reanudar Filtro", bootstyle="success")
         else:
             self.boton_pausa.configure(text="Pausar Filtro", bootstyle="secondary")
             self._mantener_capa_debajo()
+        self._publicar_estado_vivo(activo=True)
+
+    def _alternar_pausa(self):
+        """Pausa o reanuda el oscurecimiento conservando la configuración."""
+        self._establecer_pausa_ui(not self.capa.pausada)
 
     def _elegir_color(self):
         """Oculta brevemente la capa para elegir el color real sin tintado y luego lo aplica."""
@@ -938,9 +1083,59 @@ class PanelDeControl(ttk.Window):
         self._mantener_capa_debajo()
         self._ejecutar_guardado_config()
 
+    # ---------------- CANAL IPC LOCAL PARA SERVIDOR MCP ----------------
+    def _programar_sondeo_comandos(self):
+        if not self.winfo_exists():
+            return
+        self._id_sondeo_comandos = self.after(INTERVALO_VERIFICAR_COMANDOS_MS, self._procesar_comando_externo)
+
+    def _procesar_comando_externo(self):
+        self._id_sondeo_comandos = None
+        if not self.winfo_exists():
+            return
+        if ARCHIVO_COMANDO.exists():
+            try:
+                texto = ARCHIVO_COMANDO.read_text(encoding="utf-8")
+                ARCHIVO_COMANDO.unlink(missing_ok=True)
+                orden = json.loads(texto)
+                if isinstance(orden, dict):
+                    if self._ejecutar_orden_ipc(orden):
+                        return  # La orden cerró la aplicación
+            except (OSError, ValueError, TypeError) as exc:
+                registrar_mensaje_log(f"Error procesando comando IPC: {exc}")
+        self._programar_sondeo_comandos()
+
+    def _ejecutar_orden_ipc(self, orden):
+        accion = orden.get("accion")
+        if accion == "cerrar":
+            self._cerrar_aplicacion()
+            return True
+
+        if "opacidad_porcentaje" in orden and orden["opacidad_porcentaje"] is not None:
+            self._aplicar_opacidad_directa(float(orden["opacidad_porcentaje"]) / 100.0)
+
+        if "calidez_porcentaje" in orden and orden["calidez_porcentaje"] is not None:
+            self._aplicar_calidez_directa(float(orden["calidez_porcentaje"]) / 100.0)
+        elif "color" in orden and orden["color"]:
+            color = str(orden["color"]).upper()
+            if PATRON_COLOR_HEX.match(color):
+                self.etiqueta_calidez.configure(text="Personalizado")
+                self._aplicar_color(color)
+
+        if "direccion" in orden and orden["direccion"] in DIRECCIONES:
+            self.selector_direccion.set(orden["direccion"])
+            self.capa.cambiar_direccion(orden["direccion"])
+
+        if "pausado" in orden and orden["pausado"] is not None:
+            self._establecer_pausa_ui(bool(orden["pausado"]))
+
+        self._mantener_capa_debajo()
+        self._ejecutar_guardado_config()
+        return False
+
     def _cerrar_aplicacion(self):
-        """Guarda la configuración final y cierra limpiamente."""
-        for attr in ("_id_guardado_config", "_id_aplicar_calidez"):
+        """Guarda la configuración final, marca estado inactivo y cierra limpiamente."""
+        for attr in ("_id_guardado_config", "_id_aplicar_calidez", "_id_sondeo_comandos"):
             aid = getattr(self, attr, None)
             if aid is not None:
                 try:
@@ -954,13 +1149,296 @@ class PanelDeControl(ttk.Window):
             self.capa.direccion_actual,
             self.calidez_actual,
         )
+        self._publicar_estado_vivo(activo=False)
+        self._liberar_iconos_win32()
         self.destroy()
+
+
+# ---------------- SERVIDOR MCP LOCAL (JSON-RPC 2.0 SOBRE STDIO) ----------------
+MCP_PROTOCOL_VERSION = "2024-11-05"
+MODOS_RAPIDOS_MCP = {
+    "noche": 0,
+    "noche_calida": round(CALIDEZ_NOCHE_CALIDA * 100),
+    "ambar": 100,
+}
+
+HERRAMIENTAS_MCP = [
+    {
+        "name": "obtener_estado",
+        "description": "Obtiene el estado actual del filtro de brillo de pantalla (activo, oscuridad, calidez Negro-Ámbar, color, dirección y pausa).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ajustar_brillo",
+        "description": "Ajusta la oscuridad (0-90%), la calidez Negro ↔ Ámbar (0-100%), un color hexadecimal personalizado y/o la dirección del degradado. Inicia el filtro automáticamente si estaba cerrado.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "opacidad_porcentaje": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 90,
+                    "description": "Nivel de oscuridad de 0 (transparente) a 90 (máximo permitido).",
+                },
+                "calidez_porcentaje": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100,
+                    "description": "Mezcla entre Negro (0) y Ámbar (100). 45 corresponde a Noche Cálida.",
+                },
+                "color": {
+                    "type": "string",
+                    "pattern": "^#[0-9A-Fa-f]{6}$",
+                    "description": "Color hexadecimal personalizado (#RRGGBB). Se ignora si se indica calidez_porcentaje.",
+                },
+                "direccion": {
+                    "type": "string",
+                    "enum": list(DIRECCIONES),
+                    "description": "Uniforme o degradado desde un borde de la pantalla.",
+                },
+                "iniciar_si_cerrado": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Si es true y el programa no está abierto, lo inicia automáticamente.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "aplicar_modo",
+        "description": "Aplica uno de los modos rápidos: 'noche' (negro puro), 'noche_calida' (mezcla equilibrada Negro+Ámbar) o 'ambar' (modo lectura).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "modo": {
+                    "type": "string",
+                    "enum": ["noche", "noche_calida", "ambar"],
+                    "description": "Modo predefinido a aplicar.",
+                },
+                "opacidad_porcentaje": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 90,
+                    "description": "Opcional: ajustar también el porcentaje de oscuridad.",
+                },
+            },
+            "required": ["modo"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "pausar_filtro",
+        "description": "Pausa o reanuda temporalmente el filtro de pantalla sin perder la configuración.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "pausado": {
+                    "type": "boolean",
+                    "description": "true para pausar (pantalla normal), false para reanudar el filtro.",
+                },
+            },
+            "required": ["pausado"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "cerrar_filtro",
+        "description": "Cierra limpiamente la ventana y el filtro de Control Brillo de Pantalla.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+def _leer_estado_para_mcp():
+    activa = instancia_gui_activa()
+    config = cargar_configuracion()
+    base = {
+        "activo": activa,
+        "opacidad_porcentaje": round(config["opacidad"] * 100),
+        "calidez_porcentaje": round(config["calidez"] * 100),
+        "color": config["color"],
+        "direccion": config["direccion"],
+        "pausado": False,
+    }
+    try:
+        if ARCHIVO_ESTADO.exists():
+            datos = json.loads(ARCHIVO_ESTADO.read_text(encoding="utf-8"))
+            if isinstance(datos, dict):
+                base.update(datos)
+                base["activo"] = activa
+    except (OSError, ValueError, TypeError):
+        pass
+    return base
+
+
+def _iniciar_gui_en_segundo_plano():
+    """Lanza la ventana GUI sin consola desde el proceso MCP (compatible con .exe y .py)."""
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if getattr(sys, "frozen", False):
+        ruta_actual = Path(sys.executable)
+        ruta_gui = ruta_actual.with_name("ControlBrilloDePantalla.exe")
+        comando = [str(ruta_gui if ruta_gui.exists() else ruta_actual)]
+    else:
+        ejecutable = Path(sys.executable)
+        pythonw = ejecutable.with_name("pythonw.exe")
+        comando = [str(pythonw if pythonw.exists() else ejecutable), str(Path(__file__).resolve())]
+    proc = subprocess.Popen(comando, creationflags=flags, close_fds=True)
+    # Esperar hasta que la GUI termine de inicializar y publique su estado vivo con su PID
+    for _ in range(60):
+        if instancia_gui_activa() and ARCHIVO_ESTADO.exists():
+            try:
+                datos = json.loads(ARCHIVO_ESTADO.read_text(encoding="utf-8"))
+                if datos.get("activo") and datos.get("pid") == proc.pid:
+                    return True
+            except (OSError, ValueError):
+                pass
+        time.sleep(0.1)
+    return instancia_gui_activa()
+
+
+def _enviar_comando_a_gui(orden, iniciar_si_cerrado=False):
+    if not instancia_gui_activa():
+        if not iniciar_si_cerrado:
+            return {"ok": False, "mensaje": "Control Brillo de Pantalla no está abierto.", "estado": _leer_estado_para_mcp()}
+        # Guardar preferencias iniciales en config.json antes de lanzar la GUI
+        cfg = cargar_configuracion()
+        if "opacidad_porcentaje" in orden and orden["opacidad_porcentaje"] is not None:
+            cfg["opacidad"] = max(0.0, min(OPACIDAD_MAXIMA, float(orden["opacidad_porcentaje"]) / 100.0))
+        if "calidez_porcentaje" in orden and orden["calidez_porcentaje"] is not None:
+            cfg["calidez"] = max(0.0, min(1.0, float(orden["calidez_porcentaje"]) / 100.0))
+            cfg["color"] = color_desde_calidez(cfg["calidez"])
+        elif "color" in orden and orden["color"] and PATRON_COLOR_HEX.match(str(orden["color"])):
+            cfg["color"] = str(orden["color"]).upper()
+        if "direccion" in orden and orden["direccion"] in DIRECCIONES:
+            cfg["direccion"] = orden["direccion"]
+        guardar_configuracion(cfg["opacidad"], cfg["color"], cfg["direccion"], cfg["calidez"])
+        iniciada = _iniciar_gui_en_segundo_plano()
+        if not iniciada:
+            return {"ok": False, "mensaje": "No se pudo iniciar Control Brillo de Pantalla.", "estado": _leer_estado_para_mcp()}
+        if orden.get("pausado") is None:
+            return {"ok": True, "estado": _leer_estado_para_mcp()}
+
+    orden_con_id = dict(orden)
+    orden_con_id["id"] = time.time_ns()
+    escribir_json_atomico(ARCHIVO_COMANDO, orden_con_id)
+
+    # Esperar brevemente a que la GUI consuma el archivo comando.json
+    for _ in range(25):
+        if not ARCHIVO_COMANDO.exists():
+            time.sleep(0.05)
+            break
+        time.sleep(0.05)
+    return {"ok": True, "estado": _leer_estado_para_mcp()}
+
+
+def _ejecutar_herramienta_mcp(nombre, argumentos):
+    args = argumentos if isinstance(argumentos, dict) else {}
+    if nombre == "obtener_estado":
+        return _leer_estado_para_mcp()
+    if nombre == "ajustar_brillo":
+        iniciar = bool(args.get("iniciar_si_cerrado", True))
+        return _enviar_comando_a_gui({"accion": "ajustar", **args}, iniciar_si_cerrado=iniciar)
+    if nombre == "aplicar_modo":
+        modo = str(args.get("modo", "")).lower()
+        if modo not in MODOS_RAPIDOS_MCP:
+            raise ValueError(f"Modo desconocido: {modo}. Usa: noche, noche_calida o ambar.")
+        orden = {"accion": "ajustar", "calidez_porcentaje": MODOS_RAPIDOS_MCP[modo]}
+        if "opacidad_porcentaje" in args and args["opacidad_porcentaje"] is not None:
+            orden["opacidad_porcentaje"] = args["opacidad_porcentaje"]
+        return _enviar_comando_a_gui(orden, iniciar_si_cerrado=True)
+    if nombre == "pausar_filtro":
+        return _enviar_comando_a_gui({"accion": "ajustar", "pausado": bool(args.get("pausado", True))}, iniciar_si_cerrado=False)
+    if nombre == "cerrar_filtro":
+        if not instancia_gui_activa():
+            return {"ok": True, "mensaje": "Ya estaba cerrado.", "estado": _leer_estado_para_mcp()}
+        return _enviar_comando_a_gui({"accion": "cerrar"}, iniciar_si_cerrado=False)
+    raise ValueError(f"Herramienta desconocida: {nombre}")
+
+
+def _escribir_respuesta_mcp(mensaje):
+    linea = json.dumps(mensaje, ensure_ascii=False) + "\n"
+    sys.stdout.write(linea)
+    sys.stdout.flush()
+
+
+def ejecutar_servidor_mcp():
+    """Servidor MCP estándar (JSON-RPC 2.0 por stdio, estrictamente local, cero dependencias externas)."""
+    if sys.stdin is None or sys.stdout is None:
+        registrar_mensaje_log("Modo --mcp iniciado sin canales stdio disponibles.")
+        return
+
+    for linea in sys.stdin:
+        linea = linea.strip()
+        if not linea:
+            continue
+        req_id = None
+        try:
+            solicitud = json.loads(linea)
+            req_id = solicitud.get("id")
+            metodo = solicitud.get("method", "")
+            params = solicitud.get("params") or {}
+
+            # Notificaciones JSON-RPC (sin id) no llevan respuesta
+            if req_id is None:
+                continue
+
+            if metodo == "initialize":
+                resultado = {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "control-brillo-de-pantalla", "version": VERSION_APP},
+                }
+            elif metodo == "ping":
+                resultado = {}
+            elif metodo == "tools/list":
+                resultado = {"tools": HERRAMIENTAS_MCP}
+            elif metodo == "tools/call":
+                nombre_tool = params.get("name", "")
+                args_tool = params.get("arguments") or {}
+                datos = _ejecutar_herramienta_mcp(nombre_tool, args_tool)
+                resultado = {
+                    "content": [{"type": "text", "text": json.dumps(datos, ensure_ascii=False, indent=2)}],
+                    "isError": False,
+                }
+            else:
+                _escribir_respuesta_mcp({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Método no soportado: {metodo}"},
+                })
+                continue
+
+            _escribir_respuesta_mcp({"jsonrpc": "2.0", "id": req_id, "result": resultado})
+        except Exception as exc:
+            registrar_mensaje_log(f"Error en servidor MCP: {exc}")
+            if req_id is not None:
+                _escribir_respuesta_mcp({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32000, "message": str(exc)},
+                })
 
 
 # ---------------- PUNTO DE ENTRADA PRINCIPAL ----------------
 def main():
+    if "--mcp" in sys.argv[1:] or (
+        getattr(sys, "frozen", False) and Path(sys.executable).stem.lower().endswith("mcp")
+    ):
+        ejecutar_servidor_mcp()
+        return
+
     sys.excepthook = lambda t, v, tb: registrar_excepcion("hilo principal", t, v, tb, mostrar_alerta=True)
     activar_dpi_awareness()
+    registrar_identidad_barra_tareas()
 
     manejador_mutex = adquirir_instancia_unica()
     if manejador_mutex is None:

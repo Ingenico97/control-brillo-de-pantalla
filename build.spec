@@ -19,12 +19,12 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
-exe = EXE(
+exe_gui = EXE(
     pyz,
     a.scripts,
     [],
     exclude_binaries=True,
-    name="ControlDePantalla",
+    name="ControlBrilloDePantalla",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -34,11 +34,27 @@ exe = EXE(
     icon="brillo.ico",
 )
 
+exe_mcp = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="ControlBrilloMCP",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+    disable_windowed_traceback=False,
+    icon="brillo.ico",
+)
+
 coll = COLLECT(
-    exe,
+    exe_gui,
+    exe_mcp,
     a.binaries,
     a.datas,
     strip=False,
     upx=False,
-    name="ControlDePantalla",
+    name="ControlBrilloDePantalla",
 )
